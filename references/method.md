@@ -1,37 +1,44 @@
-# 方法
+# Method
 
-## 成本口径
+[中文](method.zh-CN.md)
 
-每次调用的成本按"等价输入 token"计：缓存读 ×0.1，缓存写 ×1.25（5 分钟 TTL）或 ×2（1 小时 TTL），输出 ×5。这是 API 的价格比例；订阅额度怎么计没公开，所以脚本另做敏感性分析。最优阈值只取决于这些比例，不取决于绝对价格。
+## Cost unit
 
-## 1. 运筹学：经济订货批量（EOQ）
+Every call is priced in "equivalent input tokens": cache read ×0.1, cache write ×1.25 (5-minute TTL) or ×2 (1-hour TTL), output ×5. These are API price ratios; how subscription quota is metered is not published, so the script also runs a sensitivity check. The optimal threshold depends only on the ratios, not on absolute prices.
 
-把上下文看成库存：
-- 每次调用上下文平均增长 g（需求速率）。
-- 每次调用重读整个上下文，单位持有成本 h = 缓存读权重。
-- 到触发点 T 就压缩，压缩后回到 B = F + S + r（起点 + 摘要 + 读回的文件）。一次压缩的固定成本 K = 输出权重 × S + 缓存写权重 × B，相当于订货成本。
+## 1. Operations research: economic order quantity (EOQ)
 
-一个周期 x = T − B，含 x/g 次调用，平均上下文 B + x/2。按更新报酬定理，长期每次调用成本 = 周期成本 / 周期调用数：
+Treat the context as inventory:
+- Context grows by g tokens per call on average (the demand rate).
+- Every call re-reads the whole context, so the holding cost per token per call is h = the cache-read weight.
+- At trigger point T the conversation is compacted and restarts at B = F + S + r (session start + summary + files read back). One compaction costs K = output weight × S + cache-write weight × B: the ordering cost.
+
+A cycle of x = T − B holds x/g calls with an average context of B + x/2. By the renewal-reward theorem, long-run cost per call = cycle cost / calls per cycle:
 
   c(x) = h·B + h·x/2 + h·g + g·K/x
 
-求导为零得 x* = √(2gK/h)，即 T* = B + √(2gK/h)。这就是 EOQ 公式 Q* = √(2DS/H)。
+Setting the derivative to zero gives x* = √(2gK/h), so T* = B + √(2gK/h): the EOQ formula Q* = √(2DS/H).
 
-EOQ 的一个性质：可变成本之比 = (ρ + 1/ρ)/2，ρ = x/x*。阈值比最优高 30%，可变成本只多约 3.5%；低 30% 多约 6%。所以宁高勿低，而且最优点附近很平，给一个范围比给一个点更有用。
+EOQ is flat near the optimum: variable cost ratio = (ρ + 1/ρ)/2 with ρ = x/x*. A threshold 30% above the optimum costs only about 3.5% more; 30% below costs about 6% more. So when unsure, err high, and a range is more useful than a point.
 
-g 用均值不用中位数：长期平均成本由期望值决定，增长分布是重尾的（偶尔一次读进大文件）。
+g is a mean, not a median: long-run cost follows the expectation, and growth per call is heavy-tailed (the occasional large file read).
 
-## 2. 回放模拟
+## 2. Replay simulation
 
-EOQ 假设每次增长恒定、会话无限长。真实情况是增长忽大忽小，很多会话根本涨不到阈值。所以脚本把每个历史会话的真实增长序列、调用间隔、输出量逐次回放：对每个候选阈值 T，从会话起点开始累加，到 T 就按上面的成本压缩，空闲超过缓存 TTL 时整段重写缓存，最后对所有会话求和，取总成本最低的 T。
+EOQ assumes constant growth and endless sessions. Real growth is lumpy and many sessions end before reaching any threshold. So the script replays each historical session call by call (its real growth, idle gaps and output) under every candidate threshold: accumulate from the session start, compact at T with the costs above, re-write the whole cache when an idle gap exceeds the cache TTL, sum over sessions, and take the threshold with the lowest total.
 
-## 3. 统计：参数估计与置信区间
+## 3. Statistics: estimation and confidence intervals
 
-- S（摘要大小）= 压缩后第一次调用的上下文中位数 − 会话起点中位数。
-- r（压缩后读回）用差分估计：压缩后前 40 次调用的平均增长减去之后的平均增长，乘以 40。
-- 置信区间：按会话有放回重抽样（bootstrap），每次重算最优 T，取 5%–95% 分位。按会话而不是按调用重抽样，是因为同一会话内的调用相关。
+- S (summary size) = median context of the first call after a compaction − median session start.
+- r (read-back after compaction) by difference: mean growth over the first 40 calls after a compaction minus mean growth afterwards, times 40.
+- Confidence interval: resample sessions with replacement (bootstrap), recompute the optimal T each time, take the 5th–95th percentile. Sessions, not calls, are resampled because calls within a session are correlated.
 
-## 局限
+## 4. Quality check
 
-- 回放假设工作内容不随阈值改变；实际阈值越低压缩越频繁，丢细节导致的返工会更多，r 只捕捉到了读回文件这一部分。
-- 子 Agent 的记录不参与（它们有独立上下文，不受这个设置影响）。
+- Re-explaining: for each compaction, pair your messages in the 30 calls before with those in the 30 calls after; compare length and the share of character n-grams you already typed earlier in the session (6-grams for CJK text, 14-grams otherwise). Bootstrap CI on the paired difference.
+- Corrections by context size: share of your messages containing correction phrases, bucketed by context size at the time.
+
+## Limits
+
+- The replay assumes the work itself doesn't change with the threshold. In reality lower thresholds compact more often, and the rework from lost detail grows; r only captures the file read-back part.
+- Subagent transcripts are excluded: they have their own context and are not governed by this setting.

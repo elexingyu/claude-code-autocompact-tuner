@@ -28,7 +28,13 @@ def parse_args():
     p.add_argument("--post-calls", type=int, default=40, help="calls after a compaction counted as read-back window")
     p.add_argument("--boot", type=int, default=300, help="bootstrap resamples")
     p.add_argument("--seed", type=int, default=7)
+    p.add_argument("--lang", choices=["auto", "en", "zh"], default="auto", help="output language; auto follows LANG")
     return p.parse_args()
+
+def pick_lang(choice):
+    if choice != "auto": return choice
+    env = (os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or "").lower()
+    return "zh" if env.startswith("zh") else "en"
 
 def load_sessions(a):
     cutoff = dt.datetime.now().timestamp() - a.days * 86400
@@ -118,7 +124,9 @@ def main():
 
     # 2. Replay grid + bootstrap over sessions.
     hi = min(a.max_window - a.buffer, 1_000_000)
-    grid = list(range(int(B + 20_000) // 10_000 * 10_000, hi + 1, 10_000))
+    starts = sorted(Fs for Fs, _ in data)
+    floor = starts[int(0.9 * (len(starts) - 1))] + S + r + 30_000  # 90% of sessions keep room after a compaction
+    grid = list(range(int(floor + 9_999) // 10_000 * 10_000, hi + 1, 10_000))
     cur_T = a.current - a.buffer if a.current else None
     if cur_T and cur_T not in grid and grid[0] <= cur_T <= hi: grid = sorted(grid + [cur_T])
     per = [[simulate(Fs, steps, T, S, r, w) for T in grid] for Fs, steps in data]
@@ -137,34 +145,46 @@ def main():
     long_sessions = sum(1 for i in range(len(per)) if per[i][0][1] > 0)
 
     k = lambda x: f"{x/1000:.0f}k"
-    print("# 自动压缩阈值测算\n")
-    print(f"数据：最近 {a.days} 天 {len(data)} 个会话、{n_calls} 次调用；在最低阈值下会被压缩的会话 {long_sessions} 个。")
-    print(f"缓存 TTL 识别为 {ttl//60} 分钟，权重：缓存读 {a.w_read}、缓存写 {ww}、输出 {a.w_out}（相对普通输入）。\n")
-    print("## 量出来的参数")
-    print(f"- 每次调用上下文平均增长 g = {g:,.0f}（中位数 {st.median(deltas):,.0f}，按均值算才是长期平均成本）")
-    print(f"- 会话起点 F = {k(F)}；压缩摘要 S ≈ {k(S)}（{len(posts)} 次压缩）；压缩后读回 r ≈ {k(r)}")
-    print(f"- 压缩后起点 B = F+S+r ≈ {k(B)}\n")
-    print("## 结论")
-    print(f"- 回放最优触发点：{k(grid[j_best])}，90% 置信区间 {k(lo)}–{k(hi90)}")
-    print(f"- 比最优多耗不超过 2% 的范围：{k(min(band))}–{k(max(band))}")
-    print(f"- EOQ 闭式解：{k(T_eoq)}（假设每次增长恒定、会话无限长，作交叉验证）")
+    zh = pick_lang(a.lang) == "zh"
+    L = lambda c, e: c if zh else e
+    print(L("# 自动压缩阈值测算\n", "# Auto-compact threshold report\n"))
+    print(L(f"数据：最近 {a.days} 天 {len(data)} 个会话、{n_calls} 次调用；在最低阈值下会被压缩的会话 {long_sessions} 个。",
+            f"Data: last {a.days} days, {len(data)} sessions, {n_calls} calls; {long_sessions} sessions would compact at the lowest threshold."))
+    print(L(f"缓存 TTL 识别为 {ttl//60} 分钟，权重：缓存读 {a.w_read}、缓存写 {ww}、输出 {a.w_out}（相对普通输入）。\n",
+            f"Cache TTL detected: {ttl//60} min. Weights vs plain input: cache read {a.w_read}, cache write {ww}, output {a.w_out}.\n"))
+    print(L("## 量出来的参数", "## Measured parameters"))
+    print(L(f"- 每次调用上下文平均增长 g = {g:,.0f}（中位数 {st.median(deltas):,.0f}，按均值算才是长期平均成本）",
+            f"- Context growth per call g = {g:,.0f} mean (median {st.median(deltas):,.0f}; the mean drives long-run cost)"))
+    print(L(f"- 会话起点 F = {k(F)}；压缩摘要 S ≈ {k(S)}（{len(posts)} 次压缩）；压缩后读回 r ≈ {k(r)}",
+            f"- Session start F = {k(F)}; summary S ≈ {k(S)} ({len(posts)} compactions); read-back after compaction r ≈ {k(r)}"))
+    print(L(f"- 压缩后起点 B = F+S+r ≈ {k(B)}\n", f"- Post-compaction start B = F+S+r ≈ {k(B)}\n"))
+    print(L("## 结论", "## Result"))
+    print(L(f"- 回放最优触发点：{k(grid[j_best])}，90% 置信区间 {k(lo)}–{k(hi90)}",
+            f"- Replay-optimal trigger point: {k(grid[j_best])}, 90% CI {k(lo)}–{k(hi90)}"))
+    print(L(f"- 比最优多耗不超过 2% 的范围：{k(min(band))}–{k(max(band))}",
+            f"- Within 2% of optimal: {k(min(band))}–{k(max(band))}"))
+    print(L(f"- EOQ 闭式解：{k(T_eoq)}（假设每次增长恒定、会话无限长，作交叉验证）",
+            f"- EOQ closed form: {k(T_eoq)} (constant growth, endless sessions; a cross-check)"))
     rec = round((grid[j_best] + a.buffer) / 10_000) * 10_000
-    print(f"- **建议 CLAUDE_CODE_AUTO_COMPACT_WINDOW = {rec}**（触发点 + 预留 {k(a.buffer)}）\n")
-    print("## 各阈值对比（窗口 = 触发点 + 预留）")
-    print("| 窗口 | 触发点 | 平均每次调用等价 token | 比最优多耗 | 压缩次数 |")
+    print(L(f"- **建议 CLAUDE_CODE_AUTO_COMPACT_WINDOW = {rec}**（触发点 + 预留 {k(a.buffer)}）\n",
+            f"- **Recommended CLAUDE_CODE_AUTO_COMPACT_WINDOW = {rec}** (trigger point + {k(a.buffer)} buffer)\n"))
+    print(L("## 各阈值对比（窗口 = 触发点 + 预留）", "## Thresholds compared (window = trigger point + buffer)"))
+    print(L("| 窗口 | 触发点 | 平均每次调用等价 token | 比最优多耗 | 压缩次数 |",
+            "| Window | Trigger | Equiv. tokens per call | Extra vs optimal | Compactions |"))
     print("|---|---|---|---|---|")
     top = max(500_000, (cur_T or 0) + 50_000)
     show = sorted({grid[j_best]} | {t for t in grid if t % 50_000 == 0 and t <= top} | ({cur_T} & set(grid)))
     for T in show:
         j = grid.index(T)
         comps = sum(per[i][j][1] for i in range(len(per)))
-        mark = " ← 当前" if T == cur_T else (" ← 最优" if j == j_best else "")
+        mark = L(" ← 当前", " ← current") if T == cur_T else (L(" ← 最优", " ← optimal") if j == j_best else "")
         print(f"| {k(T + a.buffer)} | {k(T)} | {base[j]/calls_total/1000:.1f}k | +{(base[j]/base[j_best]-1)*100:.1f}% | {comps}{mark} |")
-    print("\n## 敏感性：缓存读权重变化时的最优触发点")
+    print(L("\n## 敏感性：缓存读权重变化时的最优触发点", "\n## Sensitivity: optimal trigger point vs cache-read weight"))
     for wr in (a.w_read / 2, a.w_read, a.w_read * 2):
         c = [sum(simulate(Fs, st_, T, S, r, (wr, ww, a.w_out, ttl))[0] for Fs, st_ in data) for T in grid]
-        print(f"- 缓存读 = {wr:g} → {k(grid[min(range(len(grid)), key=c.__getitem__)])}")
-    print("\n没算进去：压缩丢细节导致做错或返工多出来的调用次数；订阅额度的真实计费权重未公开，这里用 API 价格比例代替。")
+        print(f"- {L('缓存读', 'cache read')} = {wr:g} → {k(grid[min(range(len(grid)), key=c.__getitem__)])}")
+    print(L("\n没算进去：压缩丢细节导致做错或返工多出来的调用次数；订阅额度的真实计费权重未公开，这里用 API 价格比例代替。",
+            "\nNot modelled: extra work caused by details lost in compaction. Subscription quota weights are not published; API price ratios stand in."))
 
 if __name__ == "__main__":
     main()
